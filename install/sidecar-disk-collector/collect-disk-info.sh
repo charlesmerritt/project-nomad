@@ -10,7 +10,14 @@ log() {
     echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
 }
 
+is_wsl2() {
+    grep -qiE 'microsoft-standard|WSL2' /host/proc/version 2>/dev/null
+}
+
 log "disk-collector sidecar starting..."
+if is_wsl2; then
+    log "WSL2 detected. /host/proc/1/mounts is unavailable — will use /storage fallback for filesystem info."
+fi
 
 # Write a valid placeholder immediately so admin has something to parse if the
 # file is missing (first install, user deleted it, etc.). The real data from the
@@ -33,27 +40,30 @@ while true; do
     # /host/proc/mounts is a symlink to /proc/self/mounts, which always reflects the CURRENT
     # process's mount namespace (the container's), not the host's. /proc/1/mounts reflects the
     # host init process's namespace, giving us the true host mount table.
+    # On WSL2, /host/proc/1/mounts is inaccessible — skip directly to the /storage fallback.
     FS_JSON="["
     FIRST=1
-    while IFS=' ' read -r dev mountpoint fstype opts _rest; do
-        # Disregard pseudo and virtual filesystems
-        [[ "$fstype" =~ ^(tmpfs|devtmpfs|squashfs|sysfs|proc|devpts|cgroup|cgroup2|overlay|nsfs|autofs|hugetlbfs|mqueue|pstore|fusectl|binfmt_misc)$ ]] && continue
-        [[ "$mountpoint" == "none" ]] && continue
+    if ! is_wsl2 && [[ -r /host/proc/1/mounts ]]; then
+        while IFS=' ' read -r dev mountpoint fstype opts _rest; do
+            # Disregard pseudo and virtual filesystems
+            [[ "$fstype" =~ ^(tmpfs|devtmpfs|squashfs|sysfs|proc|devpts|cgroup|cgroup2|overlay|nsfs|autofs|hugetlbfs|mqueue|pstore|fusectl|binfmt_misc)$ ]] && continue
+            [[ "$mountpoint" == "none" ]] && continue
 
-        # Skip Docker bind-mounts to individual files (e.g., /etc/resolv.conf, /etc/hostname, /etc/hosts)
-        # These are not real filesystem roots and report misleading sizes
-        [[ -f "/host${mountpoint}" ]] && continue
+            # Skip Docker bind-mounts to individual files (e.g., /etc/resolv.conf, /etc/hostname, /etc/hosts)
+            # These are not real filesystem roots and report misleading sizes
+            [[ -f "/host${mountpoint}" ]] && continue
 
-        STATS=$(df -B1 "/host${mountpoint}" 2>/dev/null | awk 'NR==2{print $2,$3,$4,$5}')
-        [[ -z "$STATS" ]] && continue
+            STATS=$(df -B1 "/host${mountpoint}" 2>/dev/null | awk 'NR==2{print $2,$3,$4,$5}')
+            [[ -z "$STATS" ]] && continue
 
-        read -r size used avail pct <<< "$STATS"
-        pct="${pct/\%/}"
+            read -r size used avail pct <<< "$STATS"
+            pct="${pct/\%/}"
 
-        [[ "$FIRST" -eq 0 ]] && FS_JSON+=","
-        FS_JSON+="{\"fs\":\"${dev}\",\"size\":${size},\"used\":${used},\"available\":${avail},\"use\":${pct},\"mount\":\"${mountpoint}\"}"
-        FIRST=0
-    done < /host/proc/1/mounts
+            [[ "$FIRST" -eq 0 ]] && FS_JSON+=","
+            FS_JSON+="{\"fs\":\"${dev}\",\"size\":${size},\"used\":${used},\"available\":${avail},\"use\":${pct},\"mount\":\"${mountpoint}\"}"
+            FIRST=0
+        done < /host/proc/1/mounts
+    fi
 
     # Fallback: if no real filesystems were found from the host mount table
     # (e.g. /host/proc/1/mounts was unreadable), try the /storage mount directly.
@@ -66,7 +76,7 @@ while true; do
             pct="${pct/\%/}"
             FS_JSON+="{\"fs\":\"${dev}\",\"size\":${size},\"used\":${used},\"available\":${avail},\"use\":${pct},\"mount\":\"/storage\"}"
             FIRST=0
-            log "Used /storage mount as fallback for filesystem info."
+            if ! is_wsl2; then log "Used /storage mount as fallback for filesystem info."; fi
         fi
     fi
 
