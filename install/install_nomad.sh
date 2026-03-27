@@ -44,6 +44,10 @@ local_ip_address=''
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+is_wsl2() {
+  grep -qiE 'microsoft-standard|WSL2' /proc/version 2>/dev/null
+}
+
 header() {
   if [[ "${script_option_debug}" != 'true' ]]; then clear; clear; fi
   echo -e "${GREEN}#########################################################################${RESET}\\n"
@@ -181,12 +185,15 @@ ensure_docker_installed() {
   else
     echo -e "${GREEN}#${RESET} Docker is already installed.\\n"
     
-    # Check if Docker service is running
-    if ! systemctl is-active --quiet docker; then
+    # Check if Docker is responding (works for Docker Desktop, systemd, and non-systemd installs)
+    if ! docker info &>/dev/null; then
       echo -e "${YELLOW}#${RESET} Docker is installed but not running. Attempting to start Docker...\\n"
-      sudo systemctl start docker
-      if ! systemctl is-active --quiet docker; then
-        echo -e "${RED}#${RESET} Failed to start Docker. Please check the Docker service status and try again."
+      sudo systemctl start docker 2>/dev/null || true
+      if ! docker info &>/dev/null; then
+        echo -e "${RED}#${RESET} Failed to start Docker. Please ensure Docker is running and try again."
+        if is_wsl2; then
+          echo -e "${YELLOW}#${RESET} On WSL2: open Docker Desktop and ensure WSL integration is enabled for this distro, or run: sudo service docker start"
+        fi
         exit 1
       else
         echo -e "${GREEN}#${RESET} Docker service started successfully.\\n"
@@ -210,26 +217,29 @@ check_docker_compose() {
 setup_nvidia_container_toolkit() {
   # This function attempts to set up NVIDIA GPU support but is non-blocking
   # Any failures will result in warnings but will NOT stop the installation process
-  
+
   echo -e "${YELLOW}#${RESET} Checking for NVIDIA GPU...\\n"
-  
-  # Safely detect NVIDIA GPU
-  local has_nvidia_gpu=false
-  if command -v lspci &> /dev/null; then
-    if lspci 2>/dev/null | grep -i nvidia &> /dev/null; then
-      has_nvidia_gpu=true
-      echo -e "${GREEN}#${RESET} NVIDIA GPU detected.\\n"
+
+  # On WSL2 with Docker Desktop, GPU passthrough is managed by Docker Desktop — skip toolkit install
+  if is_wsl2 && docker context show 2>/dev/null | grep -qi 'desktop'; then
+    echo -e "${YELLOW}#${RESET} WSL2 + Docker Desktop detected. GPU support is managed by Docker Desktop.\\n"
+    if docker info 2>/dev/null | grep -qi 'nvidia'; then
+      echo -e "${GREEN}#${RESET} NVIDIA runtime available via Docker Desktop.\\n"
+    else
+      echo -e "${YELLOW}#${RESET} NVIDIA runtime not detected. Ensure Docker Desktop has GPU support enabled and CUDA WSL drivers are installed.\\n"
     fi
+    return 0
   fi
-  
-  # Also check for nvidia-smi
-  if ! $has_nvidia_gpu && command -v nvidia-smi &> /dev/null; then
+
+  # Safely detect NVIDIA GPU (nvidia-smi only — lspci is unreliable on WSL2)
+  local has_nvidia_gpu=false
+  if command -v nvidia-smi &> /dev/null; then
     if nvidia-smi &> /dev/null; then
       has_nvidia_gpu=true
       echo -e "${GREEN}#${RESET} NVIDIA GPU detected via nvidia-smi.\\n"
     fi
   fi
-  
+
   if ! $has_nvidia_gpu; then
     echo -e "${YELLOW}#${RESET} No NVIDIA GPU detected. Skipping NVIDIA container toolkit installation.\\n"
     return 0
@@ -311,8 +321,12 @@ setup_nvidia_container_toolkit() {
     fi
   fi
   
-  # Restart Docker service
+  # Restart Docker service (only if systemd is managing it)
   echo -e "${YELLOW}#${RESET} Restarting Docker service...\\n"
+  if ! systemctl is-active --quiet docker 2>/dev/null; then
+    echo -e "${YELLOW}#${RESET} Docker not managed by systemd — skipping restart. You may need to restart Docker manually.\\n"
+    return 0
+  fi
   if ! sudo systemctl restart docker 2>/dev/null; then
     echo -e "${YELLOW}#${RESET} Warning: Failed to restart Docker service. You may need to restart it manually.\\n"
     return 0
@@ -419,6 +433,12 @@ download_management_compose_file() {
   sed -i "s|MYSQL_ROOT_PASSWORD=replaceme|MYSQL_ROOT_PASSWORD=${db_root_password}|g" "$compose_file_path"
   sed -i "s|MYSQL_PASSWORD=replaceme|MYSQL_PASSWORD=${db_user_password}|g" "$compose_file_path"
   
+  # On WSL2, rslave mount propagation requires the root to be a shared mount,
+  # which it isn't by default. Drop rslave — basic disk collection still works.
+  if is_wsl2; then
+    sed -i 's|/:/host:ro,rslave|/:/host:ro|g' "$compose_file_path"
+  fi
+
   echo -e "${GREEN}#${RESET} Docker compose file configured successfully.\\n"
 }
 
@@ -459,23 +479,34 @@ start_management_containers() {
 }
 
 get_local_ip() {
-  local_ip_address=$(hostname -I | awk '{print $1}')
-  if [[ -z "$local_ip_address" ]]; then
-    echo -e "${RED}#${RESET} Unable to determine local IP address. Please check your network configuration."
-    exit 1
+  if is_wsl2; then
+    local_ip_address="localhost"
+  else
+    local_ip_address=$(hostname -I | awk '{print $1}')
+    if [[ -z "$local_ip_address" ]]; then
+      echo -e "${RED}#${RESET} Unable to determine local IP address. Please check your network configuration."
+      exit 1
+    fi
   fi
 }
 verify_gpu_setup() {
   # This function only displays GPU setup status and is completely non-blocking
   # It never exits or returns error codes - purely informational
-  
+
   echo -e "\\n${YELLOW}#${RESET} GPU Setup Verification\\n"
   echo -e "${YELLOW}===========================================${RESET}\\n"
-  
+
+  # On WSL2, nvidia-smi lives in /usr/lib/wsl/lib/ which isn't in root's PATH
+  local nvidia_smi_cmd
+  nvidia_smi_cmd=$(command -v nvidia-smi 2>/dev/null || echo "")
+  if [[ -z "$nvidia_smi_cmd" ]] && [[ -x "/usr/lib/wsl/lib/nvidia-smi" ]]; then
+    nvidia_smi_cmd="/usr/lib/wsl/lib/nvidia-smi"
+  fi
+
   # Check if NVIDIA GPU is present
-  if command -v nvidia-smi &> /dev/null; then
+  if [[ -n "$nvidia_smi_cmd" ]]; then
     echo -e "${GREEN}✓${RESET} NVIDIA GPU detected:"
-    nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | while read -r line; do
+    "$nvidia_smi_cmd" --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | while read -r line; do
       echo -e "  ${WHITE_R}$line${RESET}"
     done
     echo ""
@@ -507,13 +538,15 @@ verify_gpu_setup() {
   echo -e "${YELLOW}===========================================${RESET}\\n"
   
   # Summary
-  if command -v nvidia-smi &> /dev/null && docker info 2>/dev/null | grep -q "nvidia"; then
+  if [[ -n "$nvidia_smi_cmd" ]] && docker info 2>/dev/null | grep -q "nvidia"; then
     echo -e "${GREEN}#${RESET} GPU acceleration is properly configured! The AI Assistant will use your GPU.\\n"
   else
     echo -e "${YELLOW}#${RESET} GPU acceleration not detected. The AI Assistant will run in CPU-only mode.\\n"
-    if command -v nvidia-smi &> /dev/null && ! docker info 2>/dev/null | grep -q "nvidia"; then
+    if [[ -n "$nvidia_smi_cmd" ]] && ! docker info 2>/dev/null | grep -q "nvidia"; then
       echo -e "${YELLOW}#${RESET} Tip: Your GPU is detected but Docker runtime is not configured.\\n"
-      echo -e "${YELLOW}#${RESET} Try restarting Docker: ${WHITE_R}sudo systemctl restart docker${RESET}\\n"
+      if ! is_wsl2; then
+        echo -e "${YELLOW}#${RESET} Try restarting Docker: ${WHITE_R}sudo systemctl restart docker${RESET}\\n"
+      fi
     fi
   fi
 }
