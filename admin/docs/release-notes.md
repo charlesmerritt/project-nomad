@@ -1,5 +1,11 @@
 # Release Notes
 
+## Unreleased - March 27, 2026
+
+### Bug Fixes
+- **Install**: Fixed multiple compatibility issues preventing the install script from running correctly on WSL2 with
+Docker Desktop.
+
 ## Version 1.30.3 - March 25, 2026
 
 ### Features
